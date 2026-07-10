@@ -1,0 +1,7 @@
+{
+  "name": "Educational Chatbot",
+  "description": "An intelligent virtual tutor providing curriculum-aligned academic assistance, doubt solving, quiz generation, and personalized study notes.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}

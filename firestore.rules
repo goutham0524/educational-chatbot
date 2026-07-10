@@ -1,0 +1,170 @@
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (Auth UID)
+// Fields:
+//   - uid: string (required)
+//   - email: string (required, email format)
+//   - displayName: string (required, < 100 chars)
+//   - role: string (required, enum: ['student', 'teacher', 'admin'])
+//   - branch: string (optional)
+//   - semester: number (optional, 1-8)
+//   - createdAt: timestamp (required)
+//
+// Collection: users/{userId}/chats
+// Document ID: {chatId}
+// Fields:
+//   - role: string (required, enum: ['user', 'model'])
+//   - content: string (required, < 10000 chars)
+//   - timestamp: timestamp (required)
+//   - subject: string (optional)
+//   - groundingMetadata: map (optional)
+//
+// Collection: quizzes
+// Document ID: {quizId}
+// Fields:
+//   - topic: string (required, < 200 chars)
+//   - score: number (required, >= 0)
+//   - total: number (required, > 0)
+//   - accuracy: number (required, 0-100)
+//   - userId: string (required, matches creator)
+//   - createdAt: timestamp (required)
+//
+// Collection: materials
+// Document ID: {materialId}
+// Fields:
+//   - title: string (required, < 200 chars)
+//   - type: string (required, enum: ['note', 'pdf', 'video'])
+//   - subject: string (required)
+//   - content: string (optional)
+//   - url: string (optional, valid URL)
+//   - createdBy: string (required, matches creator)
+//   - createdAt: timestamp (required)
+//
+// ===============================================================
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
+          (request.auth.token.email == "admin@example.com" && request.auth.token.email_verified == true));
+    }
+
+    function isTeacher() {
+      return isAuthenticated() &&
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher' || isAdmin());
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string && (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasRequiredFields(['uid', 'email', 'displayName', 'role', 'createdAt']) &&
+             hasOnlyAllowedFields(['uid', 'email', 'displayName', 'role', 'branch', 'semester', 'createdAt']) &&
+             data.uid == request.auth.uid &&
+             data.email == request.auth.token.email &&
+             isValidEmail(data.email) &&
+             data.displayName is string && data.displayName.size() < 100 &&
+             data.role in ['student', 'teacher', 'admin'] &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return hasRequiredFields(['role', 'content', 'timestamp']) &&
+             hasOnlyAllowedFields(['role', 'content', 'timestamp', 'subject', 'groundingMetadata']) &&
+             data.role in ['user', 'model'] &&
+             data.content is string && data.content.size() < 10000 &&
+             data.timestamp is timestamp;
+    }
+
+    function isValidQuiz(data) {
+      return hasRequiredFields(['topic', 'score', 'total', 'accuracy', 'userId', 'createdAt']) &&
+             hasOnlyAllowedFields(['topic', 'score', 'total', 'accuracy', 'userId', 'createdAt']) &&
+             data.topic is string && data.topic.size() < 200 &&
+             data.score is number && data.score >= 0 &&
+             data.total is number && data.total > 0 &&
+             data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 100 &&
+             data.userId == request.auth.uid &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidMaterial(data) {
+      return hasRequiredFields(['title', 'type', 'subject', 'createdBy', 'createdAt']) &&
+             hasOnlyAllowedFields(['title', 'type', 'subject', 'content', 'url', 'createdBy', 'createdAt']) &&
+             data.title is string && data.title.size() < 200 &&
+             data.type in ['note', 'pdf', 'video'] &&
+             data.subject is string &&
+             (!('url' in data) || isValidUrl(data.url)) &&
+             data.createdBy == request.auth.uid &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) && isValidUser(request.resource.data) && (request.resource.data.role == 'student' || isAdmin());
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) && (request.resource.data.role == resource.data.role || isAdmin());
+    }
+
+    match /users/{userId}/chats/{chatId} {
+      allow read, write: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidChatMessage(request.resource.data);
+    }
+
+    match /quizzes/{quizId} {
+      allow read: if isAuthenticated() && (request.auth.uid == resource.data.userId || isAdmin());
+      allow create: if isAuthenticated() && isValidQuiz(request.resource.data);
+      allow update: if false; // Quizzes are immutable records
+      allow delete: if isAdmin();
+    }
+
+    match /materials/{materialId} {
+      allow read: if isAuthenticated();
+      allow create: if isTeacher() && isValidMaterial(request.resource.data);
+      allow update: if isTeacher() && isValidMaterial(request.resource.data) && request.resource.data.createdBy == resource.data.createdBy;
+      allow delete: if isTeacher() && request.auth.uid == resource.data.createdBy;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
